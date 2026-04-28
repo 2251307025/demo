@@ -3,6 +3,9 @@ package com.chj.rpc.consumer;
 import com.chj.rpc.codec.RequestEncoder;
 import com.chj.rpc.codec.SSDecoder;
 import com.chj.rpc.exception.RpcException;
+import com.chj.rpc.loadbalance.LoadBalancer;
+import com.chj.rpc.loadbalance.RandomLoadBalancer;
+import com.chj.rpc.loadbalance.RoundRobinLoadBalancer;
 import com.chj.rpc.message.Request;
 import com.chj.rpc.message.Response;
 import com.chj.rpc.registry.DefaultServiceRegistry;
@@ -10,10 +13,7 @@ import com.chj.rpc.registry.RegistryConfig;
 import com.chj.rpc.registry.ServiceMetadata;
 import com.chj.rpc.registry.ServiceRegistry;
 import io.netty.bootstrap.Bootstrap;
-import io.netty.channel.Channel;
-import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInitializer;
-import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.*;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import lombok.extern.slf4j.Slf4j;
@@ -30,53 +30,86 @@ import java.util.concurrent.TimeUnit;
 @Slf4j
 public class ConsumerProxyFactory {
     // 在途请求
-    private final Map<Integer,CompletableFuture<Response>> inFlightRequestTable=new ConcurrentHashMap<>();
+    private final Map<Integer,CompletableFuture<Response>> inFlightRequestTable;
 
-    private final ConnectionManager manager =new ConnectionManager(createBootstrap());
+    private final ConnectionManager manager;
 
     private final ServiceRegistry serviceRegistry;
+    private final ConsumerProperties consumerProperties;
 
-    public ConsumerProxyFactory(RegistryConfig config) throws Exception {
+    public ConsumerProxyFactory(ConsumerProperties consumerProperties) throws Exception {
         this.serviceRegistry = new DefaultServiceRegistry();
-        serviceRegistry.init(config);
+        serviceRegistry.init(consumerProperties.getRegistryConfig());
+        this.manager = new ConnectionManager(createBootstrap(consumerProperties));
+        this.inFlightRequestTable=new ConcurrentHashMap<>();
+        this.consumerProperties=consumerProperties;
     }
 
-    private Bootstrap createBootstrap(){
+    private Bootstrap createBootstrap(ConsumerProperties consumerProperties ){
         Bootstrap bootstrap=new Bootstrap();
-        bootstrap.group(new NioEventLoopGroup())
+        bootstrap.group(new NioEventLoopGroup(consumerProperties.getWorkThreadNum()))
                 .channel(NioSocketChannel.class)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, consumerProperties.getConnectTimeoutMs())
                 .handler(new ChannelInitializer<NioSocketChannel>() {
                     @Override
                     protected void initChannel(NioSocketChannel nioSocketChannel) throws Exception {
                         nioSocketChannel.pipeline()
                                 .addLast(new SSDecoder())
                                 .addLast(new RequestEncoder())
-                                .addLast(new SimpleChannelInboundHandler<Response>() {
-                                    @Override
-                                    protected void channelRead0(ChannelHandlerContext channelHandlerContext, Response response) throws Exception {
-                                        CompletableFuture<Response> requestFuture = inFlightRequestTable.remove(response.getRequestId());
-                                        if (requestFuture==null){
-                                            log.warn("request Id {}找不到",response.getRequestId());
-                                            return;
-                                        }
-                                        requestFuture.complete(response);
-                                    }
-                                });
+                                .addLast(new ConsumerHandler());
                     }
                 });
         return bootstrap;
+    }
+    private class ConsumerHandler extends SimpleChannelInboundHandler<Response>{
+        @Override
+        protected void channelRead0(ChannelHandlerContext channelHandlerContext, Response response) throws Exception {
+            CompletableFuture<Response> requestFuture = inFlightRequestTable.remove(response.getRequestId());
+            if (requestFuture==null){
+                log.warn("request Id {}找不到",response.getRequestId());
+                return;
+            }
+            requestFuture.complete(response);
+        }
+        @Override
+        public void channelActive(ChannelHandlerContext ctx) throws Exception {
+            log.info("地址{}连接了", ctx.channel().remoteAddress());
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            log.info("地址{}断开了连接", ctx.channel().remoteAddress());
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
+            log.info("发生了异常", cause);
+            ctx.channel().close();
+        }
     }
     public <I> I createConsumerProxy(Class<I> interfaceClass){
         return (I) Proxy.newProxyInstance(
                 Thread.currentThread().getContextClassLoader(),
                 new Class[]{interfaceClass},
-                new ConsumerInvocationHandler(interfaceClass));
+                new ConsumerInvocationHandler(interfaceClass,creataLoadBalancer()));
+    }
+    private LoadBalancer creataLoadBalancer(){
+        switch (this.consumerProperties.getLoadBalance()){
+            case "robin":
+                return new RoundRobinLoadBalancer();
+            case "random":
+                return new RandomLoadBalancer();
+            default:
+                throw new IllegalArgumentException(this.consumerProperties.getLoadBalance()+"负载均衡不支持");
+        }
     }
 
     private class ConsumerInvocationHandler implements InvocationHandler{
-        private final Class<?> interfaceClass;
-        public ConsumerInvocationHandler(Class<?> interfaceClass){
+        final Class<?> interfaceClass;
+        final LoadBalancer loadBalancer;
+        public ConsumerInvocationHandler(Class<?> interfaceClass,LoadBalancer loadBalancer){
             this.interfaceClass=interfaceClass;
+            this.loadBalancer=loadBalancer;
         }
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
@@ -89,7 +122,7 @@ public class ConsumerProxyFactory {
                 if (serviceMetadata.isEmpty()){
                     throw new RpcException(interfaceClass.getName()+"没有可用的提供者");
                 }
-                ServiceMetadata providerMetadata=serviceMetadata.get(0);
+                ServiceMetadata providerMetadata=loadBalancer.select(serviceMetadata);
                 Channel channel = manager.getChannel(providerMetadata.getHost(), providerMetadata.getPort());
                 if (channel==null){
                     throw new RpcException("provider 连接失败");
@@ -102,7 +135,7 @@ public class ConsumerProxyFactory {
                         responseFutue.completeExceptionally(f.cause());
                     }
                 });
-                Response response = responseFutue.get(3, TimeUnit.SECONDS);
+                Response response = responseFutue.get(consumerProperties.getRequestTimeoutMs(), TimeUnit.MILLISECONDS);
                 return processResponse(response);
             } catch (RpcException e){
                 throw e;

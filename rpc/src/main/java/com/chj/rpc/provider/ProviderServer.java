@@ -18,19 +18,15 @@ import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 public class ProviderServer {
-    private final String host;
-    private final int port;
+    private final ProviderProperties providerProperties;
     private final ServiceRegistry serviceRegistry;
-    private final RegistryConfig config;
     private final ProviderRegistry registry;
     private EventLoopGroup bossEventLoopGroup;
     private EventLoopGroup workerEventLoopGroup;
 
-    public ProviderServer(String host, int port, RegistryConfig config) {
-        this.config = config;
+    public ProviderServer(ProviderProperties providerProperties) {
         this.serviceRegistry = new DefaultServiceRegistry();
-        this.host = host;
-        this.port = port;
+        this.providerProperties=providerProperties;
         this.registry = new ProviderRegistry();
     }
 
@@ -40,9 +36,9 @@ public class ProviderServer {
 
     public void start() {
         bossEventLoopGroup = new NioEventLoopGroup();
-        workerEventLoopGroup = new NioEventLoopGroup(4);
+        workerEventLoopGroup = new NioEventLoopGroup(providerProperties.getWorkThreadNum());
         try {
-            serviceRegistry.init(config);
+            serviceRegistry.init(providerProperties.getRegistryConfig());
             ServerBootstrap serverBootstrap = new ServerBootstrap();
             serverBootstrap.group(bossEventLoopGroup, workerEventLoopGroup)
                     .channel(NioServerSocketChannel.class)
@@ -56,7 +52,7 @@ public class ProviderServer {
                                     .addLast(new ProviderHandler());
                         }
                     });
-            serverBootstrap.bind(port).sync();
+            serverBootstrap.bind(providerProperties.getPort()).sync();
             registry.allServiceName().stream().map(this::buildMetadata).toList().forEach(this.serviceRegistry::registerService);
         } catch (Exception e) {
             throw new RuntimeException("服务器启动异常", e);
@@ -66,8 +62,8 @@ public class ProviderServer {
     public ServiceMetadata buildMetadata(String serviceName) {
         ServiceMetadata metadata = new ServiceMetadata();
         metadata.setServiceName(serviceName);
-        metadata.setPort(port);
-        metadata.setHost(host);
+        metadata.setPort(providerProperties.getPort());
+        metadata.setHost(providerProperties.getHost());
         return metadata;
     }
 

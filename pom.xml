@@ -14,7 +14,6 @@
         <module>redis-demo</module>
         <module>netty-study</module>
         <module>rpc</module>
-        <module>test</module>
     </modules>
 
     <properties>

@@ -20,21 +20,28 @@ public class SSDecoder extends LengthFieldBasedFrameDecoder {
     @Override
     protected Object decode(ChannelHandlerContext ctx, ByteBuf in) throws Exception {
         ByteBuf frame= (ByteBuf) super.decode(ctx, in);
-        byte[] logic=new byte[Message.MAGIC.length];
-        frame.readBytes(logic);
-        if (!Arrays.equals(logic, Message.MAGIC)) {
-            throw new IllegalArgumentException("魔数不对! 协议有问题");
+        if (frame==null){
+            return null;
         }
-        byte messageType = frame.readByte();
-        byte[] body=new byte[frame.readableBytes()];
-        frame.readBytes(body);
-        if (Objects.equals(Message.MessageType.REQUEST.getCode(),messageType)){
-            return deserializeRequest(body);
+        try{
+            byte[] logic=new byte[Message.MAGIC.length];
+            frame.readBytes(logic);
+            if (!Arrays.equals(logic, Message.MAGIC)) {
+                throw new IllegalArgumentException("魔数不对! 协议有问题");
+            }
+            byte messageType = frame.readByte();
+            byte[] body=new byte[frame.readableBytes()];
+            frame.readBytes(body);
+            if (Objects.equals(Message.MessageType.REQUEST.getCode(),messageType)){
+                return deserializeRequest(body);
+            }
+            if (Objects.equals(Message.MessageType.RESPONSE.getCode(),messageType)){
+                return deserializeResponse(body);
+            }
+            throw new IllegalArgumentException("消息类型不支持"+messageType);
+        }finally {
+            frame.release();
         }
-        if (Objects.equals(Message.MessageType.RESPONSE.getCode(),messageType)){
-            return deserializeResponse(body);
-        }
-        throw new IllegalArgumentException("消息类型不支持"+messageType);
     }
 
     private Request deserializeRequest(byte[] body) {
